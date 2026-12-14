@@ -29,13 +29,13 @@ function Invoke-CIPPStandardDefenderCompliancePolicy {
             {"type":"switch","name":"standards.DefenderCompliancePolicy.iosDeviceBlockedOnMissingPartnerData","label":"Block iOS if partner data unavailable","defaultValue":false}
             {"type":"switch","name":"standards.DefenderCompliancePolicy.allowPartnerToCollectIosCertificateMetadata","label":"Enable Certificate Sync for iOS/iPadOS devices","defaultValue":false}
             {"type":"switch","name":"standards.DefenderCompliancePolicy.allowPartnerToCollectIosPersonalCertificateMetadata","label":"Send full certificate inventory data on personally-owned iOS/iPadOS devices","defaultValue":false}
-            {"type":"switch","name":"standards.DefenderCompliancePolicy.ConnectMac","label":"Connect macOS devices to MDE","defaultValue":false}
-            {"type":"switch","name":"standards.DefenderCompliancePolicy.macDeviceBlockedOnMissingPartnerData","label":"Block macOS if partner data unavailable","defaultValue":false}
+            {"type":"switch","name":"standards.DefenderCompliancePolicy.ConnectMac","label":"Connect macOS devices to MDE (Note: enabling this forces 'Block macOS if partner data unavailable' to on)","defaultValue":false}
+            {"type":"switch","name":"standards.DefenderCompliancePolicy.macDeviceBlockedOnMissingPartnerData","label":"Block macOS if partner data unavailable (Note: Microsoft enforces this to on when Connect macOS devices to MDE is on)","defaultValue":false}
             {"type":"switch","name":"standards.DefenderCompliancePolicy.ConnectWindows","label":"Connect Windows 10.0.15063+ to MDE (Note: enabling this forces 'Block Windows if partner data unavailable' to on)","defaultValue":false}
             {"type":"switch","name":"standards.DefenderCompliancePolicy.windowsMobileApplicationManagementEnabled","label":"Connect Windows (MAM)","defaultValue":false}
             {"type":"switch","name":"standards.DefenderCompliancePolicy.windowsDeviceBlockedOnMissingPartnerData","label":"Block Windows if partner data unavailable (Note: Microsoft enforces this to on when Connect Windows 10.0.15063+ to MDE is on)","defaultValue":false}
             {"type":"switch","name":"standards.DefenderCompliancePolicy.BlockunsupportedOS","label":"Block unsupported OS versions","defaultValue":false}
-            {"type":"switch","name":"standards.DefenderCompliancePolicy.AllowMEMEnforceCompliance","label":"Allow MEM enforcement of compliance","defaultValue":false}
+            {"type":"switch","name":"standards.DefenderCompliancePolicy.AllowMEMEnforceCompliance","label":"Allow Microsoft Defender for Endpoint to enforce Endpoint Security Configurations","defaultValue":false}
         IMPACT
             High Impact
         ADDEDDATE
@@ -43,6 +43,12 @@ function Invoke-CIPPStandardDefenderCompliancePolicy {
         POWERSHELLEQUIVALENT
             Graph API - deviceManagement/mobileThreatDefenseConnectors
         RECOMMENDEDBY
+        REQUIREDCAPABILITIES
+            "INTUNE_A"
+            "MDM_Services"
+            "EMS"
+            "SCCM"
+            "MICROSOFTINTUNEPLAN1"
         UPDATECOMMENTBLOCK
             Run the Tools\Update-StandardsComments.ps1 script to update this comment block
     .LINK
@@ -50,6 +56,11 @@ function Invoke-CIPPStandardDefenderCompliancePolicy {
     #>
 
     param($Tenant, $Settings)
+
+    $TestResult = Test-CIPPStandardLicense -StandardName 'DefenderCompliancePolicy' -TenantFilter $Tenant -Preset Intune
+    if ($TestResult -eq $false) {
+        return $true
+    }
 
     $ConnectorUri = 'https://graph.microsoft.com/beta/deviceManagement/mobileThreatDefenseConnectors/fc780465-2017-40d4-a0c5-307022471b92'
 
@@ -65,14 +76,14 @@ function Invoke-CIPPStandardDefenderCompliancePolicy {
         androidDeviceBlockedOnMissingPartnerData            = [bool]$Settings.androidDeviceBlockedOnMissingPartnerData
         iosDeviceBlockedOnMissingPartnerData                = [bool]$Settings.iosDeviceBlockedOnMissingPartnerData
         windowsDeviceBlockedOnMissingPartnerData            = if ([bool]$Settings.ConnectWindows) { $true } else { [bool]$Settings.windowsDeviceBlockedOnMissingPartnerData }
-        macDeviceBlockedOnMissingPartnerData                = [bool]$Settings.macDeviceBlockedOnMissingPartnerData
+        macDeviceBlockedOnMissingPartnerData                = if ([bool]$Settings.ConnectMac) { $true } else { [bool]$Settings.macDeviceBlockedOnMissingPartnerData }
         androidMobileApplicationManagementEnabled           = [bool]$Settings.ConnectAndroidCompliance
         iosMobileApplicationManagementEnabled               = [bool]$Settings.ConnectIosCompliance
         windowsMobileApplicationManagementEnabled           = [bool]$Settings.windowsMobileApplicationManagementEnabled
         allowPartnerToCollectIosCertificateMetadata         = [bool]$Settings.allowPartnerToCollectIosCertificateMetadata
         allowPartnerToCollectIosPersonalCertificateMetadata = [bool]$Settings.allowPartnerToCollectIosPersonalCertificateMetadata
         grantMobileThreatDefensePartnerRole                 = [bool]$Settings.grantMobileThreatDefensePartnerRole
-        microsoftDefenderForEndpointAttachEnabled           = $true
+        microsoftDefenderForEndpointAttachEnabled           = [bool]$Settings.AllowMEMEnforceCompliance
     }
 
     # Try to get current state

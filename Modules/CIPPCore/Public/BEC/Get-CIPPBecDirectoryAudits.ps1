@@ -15,6 +15,8 @@ function Get-CIPPBecDirectoryAudits {
         The user's object id.
     .PARAMETER StartDate
         Window start (UTC).
+    .PARAMETER EndDate
+        Window end (UTC), now when omitted.
     .PARAMETER Heuristics
         The BEC heuristics object (directoryAudit.flaggedActivities).
     .FUNCTIONALITY
@@ -25,19 +27,22 @@ function Get-CIPPBecDirectoryAudits {
         [Parameter(Mandatory = $true)][string]$TenantFilter,
         [Parameter(Mandatory = $true)][string]$UserId,
         [Parameter(Mandatory = $true)][datetime]$StartDate,
+        [datetime]$EndDate = [datetime]::UtcNow,
         [Parameter(Mandatory = $true)]$Heuristics
     )
 
     $SafeId = ConvertTo-CIPPODataFilterValue -Value $UserId -Type Guid
     $Start = $StartDate.ToUniversalTime().ToString('yyyy-MM-ddTHH:mm:ssZ')
+    $End = $EndDate.ToUniversalTime().ToString('yyyy-MM-ddTHH:mm:ssZ')
     $Select = 'id,activityDateTime,activityDisplayName,category,result,resultReason,initiatedBy,targetResources,loggedByService'
     $Requests = @(
-        @{ id = 'Target'; method = 'GET'; url = "auditLogs/directoryAudits?`$filter=activityDateTime ge $Start and targetResources/any(t:t/id eq '$SafeId')&`$top=999&`$select=$Select"; headers = @{ ConsistencyLevel = 'eventual' } }
-        @{ id = 'Actor'; method = 'GET'; url = "auditLogs/directoryAudits?`$filter=activityDateTime ge $Start and initiatedBy/user/id eq '$SafeId'&`$top=999&`$select=$Select"; headers = @{ ConsistencyLevel = 'eventual' } }
+        @{ id = 'Target'; method = 'GET'; url = "auditLogs/directoryAudits?`$filter=activityDateTime ge $Start and activityDateTime le $End and targetResources/any(t:t/id eq '$SafeId')&`$top=999&`$select=$Select"; headers = @{ ConsistencyLevel = 'eventual' } }
+        @{ id = 'Actor'; method = 'GET'; url = "auditLogs/directoryAudits?`$filter=activityDateTime ge $Start and activityDateTime le $End and initiatedBy/user/id eq '$SafeId'&`$top=999&`$select=$Select"; headers = @{ ConsistencyLevel = 'eventual' } }
     )
     $Responses = New-GraphBulkRequest -Requests $Requests -tenantid $TenantFilter -asapp $true
 
     $Flagged = @($Heuristics.directoryAudit.flaggedActivities)
+    $SensitiveUpdate = [string]($Heuristics.directoryAudit.sensitiveUpdateRegex ?? '(?i)StrongAuthentication|AlternativeSecurityId|otherMails')
     $Errors = [System.Collections.Generic.List[string]]::new()
     $Seen = [System.Collections.Generic.HashSet[string]]::new()
     $Rows = [System.Collections.Generic.List[object]]::new()
@@ -64,6 +69,12 @@ function Get-CIPPBecDirectoryAudits {
                 })
             $Activity = [string]$Item.activityDisplayName
             $IsFlagged = ($Activity -in $Flagged) -or ($Activity -like 'User registered*security info*') -or ($Activity -like '*Strong Authentication*')
+            # a plain 'Update user' counts only when it touches sign-in methods, and not when the MFA service
+            # itself refreshes the Authenticator device token (new methods also log a security-info event)
+            if (-not $IsFlagged -and $Activity -eq 'Update user' -and $Actor -notmatch '(?i)StrongAuthenticationService') {
+                $ChangedNames = @(foreach ($T in @($Item.targetResources)) { foreach ($P in @($T.modifiedProperties)) { [string]$P.displayName } })
+                $IsFlagged = [bool](@($ChangedNames | Where-Object { $_ -match $SensitiveUpdate -and $_ -ne 'Included Updated Properties' }).Count)
+            }
             $Rows.Add([pscustomobject]@{
                     Id                  = $Item.id
                     ActivityDateTime    = if ($Item.activityDateTime) { ([datetime]$Item.activityDateTime).ToUniversalTime().ToString('yyyy-MM-ddTHH:mm:ssZ') } else { $null }

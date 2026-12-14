@@ -7,79 +7,49 @@ function Set-CIPPDBCacheIntuneAppInstallStatus {
     .DESCRIPTION
         The AppInstallStatusAggregate report is the only tenant-wide app install report Intune
         exposes without a per-app filter, so it carries rollup counts (FailedDeviceCount etc.)
-        rather than per-device detail. Get-CIPPAlertIntunePolicyConflicts reads the cached rows
-        to flag applications that are failing to install.
+        rather than per-device detail. Apps with failed installs get their failed devices and error
+        codes from the per-app device report. Get-CIPPAlertIntunePolicyConflicts reads the cached
+        rows to flag applications that are failing to install.
 
     .PARAMETER TenantFilter
         The tenant to cache app install status for.
 
     .PARAMETER QueueId
         Optional queue ID for progress tracking.
+
+    .PARAMETER WaitForExport
+        Keep polling until Intune has finished the export instead of leaving it for the next run.
+        Set for an on-demand sync, where nothing else comes back to read the export for hours.
+        Throws when the export is not cached, so the sync's queue does not report a success that
+        changed nothing.
     #>
     [CmdletBinding()]
     param(
         [Parameter(Mandatory = $true)]
         [string]$TenantFilter,
-        [string]$QueueId
+        [string]$QueueId,
+        [switch]$WaitForExport,
+        # Intune takes 2-4 minutes even for an empty export
+        [int]$WaitSeconds = 480,
+        [int]$PollSeconds = 20
     )
 
-    $ReportName = 'AppInstallStatusAggregate'
-
+    $Export = $null
     try {
-        $JobsTable = Get-CIPPTable -tablename 'IntuneReportJobs'
-        $JobRow = Get-CIPPAzDataTableEntity @JobsTable -Filter "PartitionKey eq '$TenantFilter' and RowKey eq '$ReportName'"
-
-        if (-not $JobRow) {
-            # No pending job - the nightly submission was already consumed by a previous cache run
-            # or never ran. Submit a new export job now so forced cache runs are self-sufficient.
-            Write-LogMessage -API 'CIPPDBCache' -tenant $TenantFilter -message "No $ReportName export job pending - submitting a new one" -sev Info
-            $null = New-CIPPIntuneReportExportJob -TenantFilter $TenantFilter -ReportName $ReportName
-            $JobRow = Get-CIPPAzDataTableEntity @JobsTable -Filter "PartitionKey eq '$TenantFilter' and RowKey eq '$ReportName'"
-        }
-
-        $JobId = $JobRow.JobId
-        if (-not $JobId) {
-            Write-LogMessage -API 'CIPPDBCache' -tenant $TenantFilter -message 'IntuneReportJobs row missing JobId - removing' -sev Warning
-            Remove-CIPPAzDataTableEntity @JobsTable -Entity $JobRow -Force -ErrorAction SilentlyContinue
-            return
-        }
-
-        # Poll the export job until it completes. Jobs submitted by the nightly orchestrator are
-        # long since completed and pass on the first check; freshly self-submitted jobs get a
-        # bounded wait so a forced run still returns fresh data.
-        $Deadline = [datetime]::UtcNow.AddMinutes(4)
-        while ($true) {
-            try {
-                $Job = New-GraphGetRequest -uri "https://graph.microsoft.com/beta/deviceManagement/reports/exportJobs/$JobId" -tenantid $TenantFilter
-            } catch {
-                $ErrorMessage = Get-CippException -Exception $_
-                Write-LogMessage -API 'CIPPDBCache' -tenant $TenantFilter -message "$ReportName job $JobId not retrievable: $($ErrorMessage.NormalizedError)" -sev Warning -LogData $ErrorMessage
-                Remove-CIPPAzDataTableEntity @JobsTable -Entity $JobRow -Force -ErrorAction SilentlyContinue
-                return
+        # The first call submits the export when none is pending; the later ones poll it
+        $Export = Get-CIPPIntuneReportExportJob -TenantFilter $TenantFilter -ReportName 'AppInstallStatusAggregate'
+        if ($WaitForExport) {
+            $Deadline = [datetime]::UtcNow.AddSeconds($WaitSeconds)
+            while (-not $Export -and [datetime]::UtcNow -lt $Deadline) {
+                Start-Sleep -Seconds $PollSeconds
+                $Export = Get-CIPPIntuneReportExportJob -TenantFilter $TenantFilter -ReportName 'AppInstallStatusAggregate'
             }
-
-            if ($Job.status -eq 'completed') { break }
-            if ($Job.status -eq 'failed') {
-                Write-LogMessage -API 'CIPPDBCache' -tenant $TenantFilter -message "$ReportName job $JobId failed" -sev Error
-                Remove-CIPPAzDataTableEntity @JobsTable -Entity $JobRow -Force -ErrorAction SilentlyContinue
-                return
-            }
-            if ([datetime]::UtcNow -ge $Deadline) {
-                # Keep the job row so the next cache run can consume the result
-                Write-LogMessage -API 'CIPPDBCache' -tenant $TenantFilter -message "$ReportName job $JobId still '$($Job.status)' after waiting - the result will be cached on the next run" -sev Info
-                return
-            }
-            Start-Sleep -Seconds 20
+            if (-not $Export) { throw "Intune had not finished the export after $WaitSeconds seconds. Sync again in a few minutes to read it." }
         }
-
-        if (-not $Job.url) {
-            Write-LogMessage -API 'CIPPDBCache' -tenant $TenantFilter -message "$ReportName job $JobId completed but no url returned" -sev Error
-            Remove-CIPPAzDataTableEntity @JobsTable -Entity $JobRow -Force -ErrorAction SilentlyContinue
-            return
-        }
+        if (-not $Export) { return }
 
         # Rows stream off the export download, so only the rollup rows are ever held.
-        $AppStatuses = Get-CIPPIntuneReportExportRows -Url $Job.url | ForEach-Object {
+        $AppStatuses = Get-CIPPIntuneReportExportRows -Url $Export.Url | ForEach-Object {
             $Row = $_
             if (-not $Row.ApplicationId) { return }
             [pscustomobject]@{
@@ -94,16 +64,46 @@ function Set-CIPPDBCacheIntuneAppInstallStatus {
                 pendingInstallDeviceCount = [int]($Row.PendingInstallDeviceCount ?? 0)
                 notInstalledDeviceCount   = [int]($Row.NotInstalledDeviceCount ?? 0)
                 failedDevicePercentage    = [double]($Row.FailedDevicePercentage ?? 0)
+                failedDevices             = $null
             }
         }
         $AppStatuses = @($AppStatuses)
 
-        Add-CIPPDbItem -TenantFilter $TenantFilter -Type 'IntuneAppInstallStatusAggregate' -Data $AppStatuses -AddCount
-        Write-LogMessage -API 'CIPPDBCache' -tenant $TenantFilter -message "Cached $($AppStatuses.Count) app install status rows from export $JobId" -sev Info
+        foreach ($AppStatus in $AppStatuses) {
+            if ($AppStatus.failedDeviceCount -le 0) { continue }
+            try {
+                # One page per app: the alert names a few devices, the app's install status page lists the rest
+                $FailedRows = Get-CIPPIntuneReportRows -TenantFilter $TenantFilter -Uri 'https://graph.microsoft.com/beta/deviceManagement/reports/retrieveDeviceAppInstallationStatusReport' -Filter "(ApplicationId eq '$($AppStatus.id)') and (InstallState eq '2')" -OrderBy @() -MaxRows 50
+                # A device can fail twice: once in system context without a user and once for its user
+                $ByDevice = [ordered]@{}
+                foreach ($Row in $FailedRows) {
+                    if (-not $Row.DeviceId -or ($ByDevice.Contains($Row.DeviceId) -and -not $Row.UserPrincipalName)) { continue }
+                    $ByDevice[$Row.DeviceId] = [pscustomobject]@{
+                        deviceId          = $Row.DeviceId
+                        deviceName        = $Row.DeviceName
+                        userPrincipalName = $Row.UserPrincipalName
+                        errorCode         = $Row.HexErrorCode
+                        errorText         = $Row.AppInstallStateDetails_loc
+                    }
+                }
+                $AppStatus.failedDevices = @($ByDevice.Values)
+            } catch {
+                $ErrorMessage = Get-CippException -Exception $_
+                Write-LogMessage -API 'CIPPDBCache' -tenant $TenantFilter -message "Failed to read failed devices for app $($AppStatus.displayName): $($ErrorMessage.NormalizedError)" -sev Warning -LogData $ErrorMessage
+            }
+        }
 
-        Remove-CIPPAzDataTableEntity @JobsTable -Entity $JobRow -Force -ErrorAction SilentlyContinue
+        # A tenant whose last app was removed exports no rows, which must clear the previous run's apps
+        Add-CIPPDbItem -TenantFilter $TenantFilter -Type 'IntuneAppInstallStatusAggregate' -Data $AppStatuses -AddCount -ClearOnEmpty
+        Write-LogMessage -API 'CIPPDBCache' -tenant $TenantFilter -message "Cached $($AppStatuses.Count) app install status rows from export $($Export.JobId)" -sev Info
     } catch {
         $ErrorMessage = Get-CippException -Exception $_
         Write-LogMessage -API 'CIPPDBCache' -tenant $TenantFilter -message "Failed to cache app install status: $($ErrorMessage.NormalizedError)" -sev Error -LogData $ErrorMessage
+        if ($WaitForExport) { throw }
+    } finally {
+        if ($Export) {
+            $JobsTable = Get-CIPPTable -tablename 'IntuneReportJobs'
+            Remove-CIPPAzDataTableEntity @JobsTable -Entity $Export.Row -Force -ErrorAction SilentlyContinue
+        }
     }
 }

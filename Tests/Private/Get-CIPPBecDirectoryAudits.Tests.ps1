@@ -58,8 +58,8 @@ Describe 'Get-CIPPBecDirectoryAudits' {
         $script:TargetMissing = $false
     }
 
-    It 'batches one target and one actor query with the escaped user id, window start, page size and eventual consistency' {
-        $null = Get-CIPPBecDirectoryAudits -TenantFilter 'contoso.com' -UserId $script:UserId -StartDate $script:Start -Heuristics $script:Heuristics
+    It 'batches one target and one actor query with the escaped user id, window start and end, page size and eventual consistency' {
+        $null = Get-CIPPBecDirectoryAudits -TenantFilter 'contoso.com' -UserId $script:UserId -StartDate $script:Start -EndDate ([datetime]'2026-08-21T10:00:00Z') -Heuristics $script:Heuristics
         Should -Invoke ConvertTo-CIPPODataFilterValue -Times 1 -ParameterFilter { $Value -eq $script:UserId -and $Type -eq 'Guid' }
         Should -Invoke New-GraphBulkRequest -Times 1 -ParameterFilter {
             $Target = $Requests | Where-Object { $_.id -eq 'Target' }
@@ -67,8 +67,8 @@ Describe 'Get-CIPPBecDirectoryAudits' {
             @($Requests).Count -eq 2 -and
             $tenantid -eq 'contoso.com' -and $asapp -eq $true -and
             $Target.method -eq 'GET' -and $Actor.method -eq 'GET' -and
-            $Target.url -like "auditLogs/directoryAudits?`$filter=activityDateTime ge 2026-08-20T09:30:00Z and targetResources/any(t:t/id eq '$($script:UserId)')&`$top=999&`$select=id,activityDateTime,*" -and
-            $Actor.url -like "auditLogs/directoryAudits?`$filter=activityDateTime ge 2026-08-20T09:30:00Z and initiatedBy/user/id eq '$($script:UserId)'&`$top=999&`$select=id,activityDateTime,*" -and
+            $Target.url -like "auditLogs/directoryAudits?`$filter=activityDateTime ge 2026-08-20T09:30:00Z and activityDateTime le 2026-08-21T10:00:00Z and targetResources/any(t:t/id eq '$($script:UserId)')&`$top=999&`$select=id,activityDateTime,*" -and
+            $Actor.url -like "auditLogs/directoryAudits?`$filter=activityDateTime ge 2026-08-20T09:30:00Z and activityDateTime le 2026-08-21T10:00:00Z and initiatedBy/user/id eq '$($script:UserId)'&`$top=999&`$select=id,activityDateTime,*" -and
             $Target.headers.ConsistencyLevel -eq 'eventual' -and $Actor.headers.ConsistencyLevel -eq 'eventual'
         }
     }
@@ -103,7 +103,21 @@ Describe 'Get-CIPPBecDirectoryAudits' {
         $Row.Targets | Should -Be 'victim@contoso.com, Finance'
         $Row.ModifiedProperties | Should -Match '^StrongAuthenticationMethod=\[\{"MethodType":6\}\]; Included Updated Properties=x{200}\.\.\.$' -Because 'unnamed properties are dropped and long values are cut at 200 characters'
         $Row.Direction | Should -Be 'Target'
-        $Row.Flagged | Should -BeTrue -Because 'Update user is in the heuristics flag list'
+        $Row.Flagged | Should -BeTrue -Because 'an admin changed the sign-in methods'
+    }
+
+    It 'leaves ordinary profile updates and the MFA service refreshing its device token unflagged' {
+        $Mfa = [pscustomobject]@{ user = $null; app = [pscustomobject]@{ appId = $null; servicePrincipalId = 'sp-mfa'; displayName = 'Azure MFA StrongAuthenticationService' } }
+        $Victim = { param($Name) [pscustomobject]@{ id = $script:UserId; userPrincipalName = 'victim@contoso.com'; modifiedProperties = @([pscustomobject]@{ displayName = $Name; newValue = 'x' }, [pscustomobject]@{ displayName = 'Included Updated Properties'; newValue = $Name }) } }
+        $script:TargetFixture = @(
+            Get-AuditFixture -Id 'token' -Activity 'Update user' -InitiatedBy $Mfa -Targets @(& $Victim 'StrongAuthenticationPhoneAppDetail')
+            Get-AuditFixture -Id 'profile' -Activity 'Update user' -Targets @(& $Victim 'Department')
+            Get-AuditFixture -Id 'altmail' -Activity 'Update user' -Targets @(& $Victim 'otherMails')
+        )
+        $Rows = (Get-CIPPBecDirectoryAudits -TenantFilter 'contoso.com' -UserId $script:UserId -StartDate $script:Start -Heuristics $script:Heuristics).Data
+        ($Rows | Where-Object Id -EQ 'token').Flagged | Should -BeFalse
+        ($Rows | Where-Object Id -EQ 'profile').Flagged | Should -BeFalse
+        ($Rows | Where-Object Id -EQ 'altmail').Flagged | Should -BeTrue -Because 'the recovery email decides where a password reset goes'
     }
 
     It 'flags listed and security-info activities, sorts flagged newest-first, de-duplicates across directions and skips rows without an id' {

@@ -33,7 +33,11 @@ function New-ExoRequest {
 
         $ModuleVersion = '3.9.2',
         [switch]$AsApp,
-        [switch]$UseCertificate
+        [switch]$UseCertificate,
+        # Emit each page as @{ Value } as it arrives instead of returning every page at the end
+        [switch]$StreamPages,
+        # Send the body as given, for callers that have already filled in the tenant's variables
+        [switch]$SkipTextReplacement
     )
     if ((Get-AuthorisedRequest -TenantID $tenantid) -or $NoAuthCheck -eq $True) {
         if ($Compliance.IsPresent) {
@@ -57,9 +61,9 @@ function New-ExoRequest {
                 Parameters = $Params
             }
         }
-        $ExoBody = Get-CIPPTextReplacement -TenantFilter $tenantid -Text $ExoBody -EscapeForJson
+        if (-not $SkipTextReplacement) { $ExoBody = Get-CIPPTextReplacement -TenantFilter $tenantid -Text $ExoBody -EscapeForJson }
 
-        $Tenant = Get-Tenants -IncludeErrors | Where-Object { $_.defaultDomainName -eq $tenantid -or $_.customerId -eq $tenantid -or $_.initialDomainName -eq $tenantid } | Select-Object -First 1
+        $Tenant = @(Get-Tenants -IncludeErrors -TenantFilter $tenantid)[0]
         if (-not $Tenant -and $NoAuthCheck -eq $true) {
             $Tenant = [PSCustomObject]@{
                 customerId = $tenantid
@@ -103,16 +107,17 @@ function New-ExoRequest {
                 $URL = "$Resource/adminapi/$ApiVersion/$($tenant.customerId)/EXOBanner('AutogenSession')?Version=$ModuleVersion"
                 Invoke-CIPPRestMethod -ResponseHeadersVariable ComplianceHeaders -MaximumRedirection 0 -ErrorAction SilentlyContinue -Uri $URL -Headers $Headers -SkipHttpErrorCheck | Out-Null
                 $RedirectedHost = ([System.Uri]($ComplianceHeaders.Location | Select-Object -First 1)).Host
-                $RedirectedHostname = '{0}.ps.compliance.protection.outlook.com' -f ($RedirectedHost -split '\.' | Select-Object -First 1)
-                $Resource = "https://$($RedirectedHostname)"
-                try {
-                    $null = [System.Uri]$Resource
-                    $Tenant | Add-Member -MemberType NoteProperty -Name ComplianceUrl -Value $Resource
-                    $TenantTable = Get-CIPPTable -tablename 'Tenants'
-                    Add-CIPPAzDataTableEntity @TenantTable -Entity $Tenant -Force
-                } catch {
-                    Write-Error "Failed to get the Compliance URL for $($tenant.defaultDomainName), invalid URL - check the Anchor and try again."
-                    return
+                if ($RedirectedHost) {
+                    $RedirectedHostname = '{0}.ps.compliance.protection.outlook.com' -f ($RedirectedHost -split '\.' | Select-Object -First 1)
+                    $Resource = "https://$($RedirectedHostname)"
+                    try {
+                        $null = [System.Uri]$Resource
+                        $Tenant | Add-Member -MemberType NoteProperty -Name ComplianceUrl -Value $Resource
+                        $TenantTable = Get-CIPPTable -tablename 'Tenants'
+                        Add-CIPPAzDataTableEntity @TenantTable -Entity $Tenant -Force
+                    } catch {
+                        throw "Could not save the Microsoft Purview address for $($Tenant.defaultDomainName). Check CIPP storage and try again."
+                    }
                 }
             } else {
                 $Resource = $Tenant.ComplianceUrl
@@ -134,6 +139,14 @@ function New-ExoRequest {
 
                 Write-Information "POST [ $URL ] | tenant: $tenantid | cmdlet: $cmdlet"
                 Write-Verbose "Request Body: $ExoBody"
+                if ($StreamPages) {
+                    do {
+                        $Return = Invoke-CIPPRestMethod -Uri $URL -Method POST -Body $ExoBody -Headers $Headers -ContentType 'application/json; charset=utf-8'
+                        $URL = $Return.'@odata.nextLink'
+                        [PSCustomObject]@{ Value = $Return.value }
+                    } until ($null -eq $URL)
+                    return
+                }
                 $ReturnedData = do {
                     $ExoRequestParams = @{
                         Uri         = $URL
@@ -148,7 +161,7 @@ function New-ExoRequest {
                     $Return
                 } until ($null -eq $URL)
 
-                Write-Verbose "Response Headers: $($ResponseHeaders | ConvertTo-Json -Depth 5 -Compress)"
+                if ($VerbosePreference -ne 'SilentlyContinue') { Write-Verbose "Response Headers: $($ResponseHeaders | ConvertTo-Json -Depth 5 -Compress)" }
                 if ($ReturnedData.'@adminapi.warnings' -and $null -eq $ReturnedData.value) {
                     $ReturnedData.value = $ReturnedData.'@adminapi.warnings'
                 }
@@ -159,7 +172,9 @@ function New-ExoRequest {
                     $Message = if ($ReportedError.error.details.message) {
                         $ReportedError.error.details.message
                     } elseif ($ReportedError.error.innererror) {
-                        $ReportedError.error.innererror.internalException.message
+                        # Not every innererror carries an internalException; fall through to its own
+                        # message and then the top-level one rather than losing the body entirely.
+                        $ReportedError.error.innererror.internalException.message ?? $ReportedError.error.innererror.message ?? $ReportedError.error.message
                     } elseif ($ReportedError.error.message) { $ReportedError.error.message }
                 } catch { $Message = $_.ErrorDetails }
                 if ($null -eq $Message) { $Message = $ErrorMess }
@@ -168,6 +183,6 @@ function New-ExoRequest {
             return $ReturnedData.value
         }
     } else {
-        Write-Error (Get-AuthorisedRequestError -TenantID $tenantid -Context 'Exchange request')
+        throw (Get-AuthorisedRequestError -TenantID $tenantid -Context 'Exchange request')
     }
 }
